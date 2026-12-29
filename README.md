@@ -4,33 +4,29 @@
 
 ## 1. 模块作用 / Purpose
 
-SentryProtocol 把上层经 Topic 发来的哨兵自主决策请求写入 `Referee` 的哨兵决策数据（0x0120），并立即调用 `Referee::SendSentryPack()` 发送给裁判系统服务器。
-
-构造时，SentryProtocol 订阅 `referee_sentry_tp_name`（`Referee::RobotGameRefereePack`）。订阅按名称等待 Topic 出现，提供该 Topic 的 `Referee` 实例先于本实例构造。同时创建 5 个输入 Topic 并注册同步回调，每收到一条消息就更新决策变量并发送一次哨兵包：
+SentryProtocol 创建 5 个决策请求 Topic。接收回调只缓存最新目标，40 ms 专用线程合并目标后调用 `Referee::SubmitSentryTargets()`，由 Referee 根据裁判反馈决定是否发送哨兵决策数据（0x0120）。所有目标具有独立的 200 ms 接收超时和比赛阶段编号。过期或跨比赛阶段的目标停止主动重发。
 
 | 默认 Topic | 类型 | 处理 |
 | --- | --- | --- |
-| `sentry_buy_bullet_num` | `uint16_t` | `SetNeedBullet()`：把数值累加到兑换发弹量 |
-| `sentry_remote_buy_bullet_times` | `uint8_t` | `SetBulletRemote()`：远程兑换发弹量请求次数加 1，并累加兑换发弹量 |
-| `sentry_remote_buy_hp_times` | `uint8_t` | 非 0 时调用 `SetHPRemote()`：远程兑换血量请求次数加 1 |
-| `sentry_buy_resurrection` | `bool` | `SetRevivalRemote()`：设置是否兑换立即复活 |
-| `sentry_state` | `uint8_t` | `SetSwitchMode()`：切换姿态（1 进攻、2 防御、3 移动） |
+| `sentry_buy_bullet_num` | `uint16_t` | 本局非远程累计兑换发弹量目标 |
+| `sentry_remote_buy_bullet_times` | `uint16_t` | 本局累计远程兑换发弹量次数目标 |
+| `sentry_remote_buy_hp_times` | `uint16_t` | 本局累计远程兑换血量次数目标 |
+| `sentry_buy_resurrection` | `bool` | 兑换立即复活请求 |
+| `sentry_state` | `uint8_t` | 目标姿态（1–6） |
 
-`OnMonitor()` 由生成的主函数在监视循环中调用：取最新的裁判摘要，在机器人阵亡（`max_hp != 0` 且 `remain_hp == 0`）时调用 `SetConfirmRevival(true)` 并发送哨兵包，确认复活。`SetSwitchMode(State)` 供其他代码直接切换姿态并发送哨兵包。`referee` 为 `nullptr` 时发送操作被跳过。
+发送线程同时订阅 `referee_sentry_tp_name`（`Referee::RobotGameRefereePack`）。当反馈显示机器人阵亡（`max_hp != 0` 且 `remain_hp == 0`）时确认复活，存活或比赛阶段切换时清除确认。`OnMonitor()` 保留生成代码调用接口。`SetSwitchMode(State)` 与姿态 Topic 一样更新缓存目标。`referee` 为 `nullptr` 时跳过发送。
 
-SentryProtocol writes the sentry autonomous decision requests that arrive over Topics into the sentry decision data (0x0120) of `Referee` and immediately calls `Referee::SendSentryPack()` to send it to the referee system server.
-
-At construction, SentryProtocol subscribes to `referee_sentry_tp_name` (`Referee::RobotGameRefereePack`). The subscription waits for the Topic by name, so the `Referee` instance that provides the Topic is constructed before this instance. It also creates 5 input Topics and registers synchronous callbacks; each received message updates the decision variables and sends the sentry packet once:
+SentryProtocol creates five decision request Topics. Callbacks cache the latest target. A dedicated 40 ms worker combines the targets and calls `Referee::SubmitSentryTargets()`, which uses official referee feedback and sends sentry decision data (0x0120) when needed. Each cached target has a 200 ms reception timeout and a match phase epoch. Expired targets and targets from other epochs stop triggering retries.
 
 | Default Topic | Type | Handling |
 | --- | --- | --- |
-| `sentry_buy_bullet_num` | `uint16_t` | `SetNeedBullet()`: adds the value to the projectile amount to exchange |
-| `sentry_remote_buy_bullet_times` | `uint8_t` | `SetBulletRemote()`: increments the remote projectile exchange request count by 1 and adds to the amount to exchange |
-| `sentry_remote_buy_hp_times` | `uint8_t` | When non-zero calls `SetHPRemote()`: increments the remote HP exchange request count by 1 |
-| `sentry_buy_resurrection` | `bool` | `SetRevivalRemote()`: sets whether to exchange for an immediate revival |
-| `sentry_state` | `uint8_t` | `SetSwitchMode()`: switches the posture (1 attack, 2 defend, 3 move) |
+| `sentry_buy_bullet_num` | `uint16_t` | Cumulative non-remote projectile exchange target for the match |
+| `sentry_remote_buy_bullet_times` | `uint16_t` | Cumulative remote projectile exchange count target for the match |
+| `sentry_remote_buy_hp_times` | `uint16_t` | Cumulative remote HP exchange count target for the match |
+| `sentry_buy_resurrection` | `bool` | Immediate revival exchange request |
+| `sentry_state` | `uint8_t` | Target posture (1–6) |
 
-`OnMonitor()` is called by the generated main function in its monitor loop: it takes the latest referee summary and, when the robot is dead (`max_hp != 0` and `remain_hp == 0`), calls `SetConfirmRevival(true)` and sends the sentry packet to confirm the revival. `SetSwitchMode(State)` lets other code switch the posture and send the sentry packet directly. With `referee` set to `nullptr` the send operations are skipped.
+The worker owns the `referee_sentry_tp_name` (`Referee::RobotGameRefereePack`) subscription and confirms revival when the referee summary indicates death (`max_hp != 0` and `remain_hp == 0`). It clears confirmation when the robot is alive or the phase epoch changes. `OnMonitor()` retains the generated-code entry point. `SetSwitchMode(State)` caches posture just like the posture Topic. With `referee` set to `nullptr`, sends are skipped.
 
 ## 2. 构造接口 / Constructor
 
@@ -74,19 +70,19 @@ Configuration parameters:
 
 | Topic（默认名称） | 方向 | 类型 | 说明 |
 | --- | --- | --- | --- |
-| `referee_sentry_tp_name`（`robot_game_ref`） | 订阅 | `Referee::RobotGameRefereePack` | 裁判摘要，`OnMonitor()` 用于判断是否阵亡 |
-| `buy_bullet_topic_name`（`sentry_buy_bullet_num`） | 创建并订阅 | `uint16_t` | 自主兑换发弹量 |
-| `remote_buy_bullet_times_topic_name`（`sentry_remote_buy_bullet_times`） | 创建并订阅 | `uint8_t` | 远程兑换发弹量 |
-| `remote_buy_hp_times_topic_name`（`sentry_remote_buy_hp_times`） | 创建并订阅 | `uint8_t` | 远程兑换血量 |
+| `referee_sentry_tp_name`（`robot_game_ref`） | 订阅 | `Referee::RobotGameRefereePack` | 裁判摘要，发送线程用于判断是否阵亡 |
+| `buy_bullet_topic_name`（`sentry_buy_bullet_num`） | 创建并订阅 | `uint16_t` | 非远程累计兑换发弹量目标 |
+| `remote_buy_bullet_times_topic_name`（`sentry_remote_buy_bullet_times`） | 创建并订阅 | `uint16_t` | 累计远程兑换发弹量次数目标 |
+| `remote_buy_hp_times_topic_name`（`sentry_remote_buy_hp_times`） | 创建并订阅 | `uint16_t` | 累计远程兑换血量次数目标 |
 | `buy_resurrection_topic_name`（`sentry_buy_resurrection`） | 创建并订阅 | `bool` | 兑换立即复活 |
 | `state_topic_name`（`sentry_state`） | 创建并订阅 | `uint8_t` | 切换姿态 |
 
 | Topic (default name) | Direction | Type | Meaning |
 | --- | --- | --- | --- |
-| `referee_sentry_tp_name` (`robot_game_ref`) | Subscribe | `Referee::RobotGameRefereePack` | Referee summary, used by `OnMonitor()` to detect death |
-| `buy_bullet_topic_name` (`sentry_buy_bullet_num`) | Create and subscribe | `uint16_t` | Autonomous projectile exchange |
-| `remote_buy_bullet_times_topic_name` (`sentry_remote_buy_bullet_times`) | Create and subscribe | `uint8_t` | Remote projectile exchange |
-| `remote_buy_hp_times_topic_name` (`sentry_remote_buy_hp_times`) | Create and subscribe | `uint8_t` | Remote HP exchange |
+| `referee_sentry_tp_name` (`robot_game_ref`) | Subscribe | `Referee::RobotGameRefereePack` | Referee summary, used by the worker to detect death |
+| `buy_bullet_topic_name` (`sentry_buy_bullet_num`) | Create and subscribe | `uint16_t` | Cumulative non-remote projectile exchange target |
+| `remote_buy_bullet_times_topic_name` (`sentry_remote_buy_bullet_times`) | Create and subscribe | `uint16_t` | Cumulative remote projectile exchange count target |
+| `remote_buy_hp_times_topic_name` (`sentry_remote_buy_hp_times`) | Create and subscribe | `uint16_t` | Cumulative remote HP exchange count target |
 | `buy_resurrection_topic_name` (`sentry_buy_resurrection`) | Create and subscribe | `bool` | Immediate revival exchange |
 | `state_topic_name` (`sentry_state`) | Create and subscribe | `uint8_t` | Posture switch |
 
@@ -118,14 +114,14 @@ The referenced `Referee` instance is listed before this instance.
 
 依赖：
 
-- `QDU-Robomaster/Referee`：提供哨兵决策数据、`SendSentryPack()` 与 `robot_game_ref` 摘要 Topic。
+- `QDU-Robomaster/Referee@27referee` 提供哨兵决策数据、`SubmitSentryTargets()` 和 `robot_game_ref` 摘要 Topic。
 - LibXR。
 
 硬件：经 `Referee` 连接裁判系统的串口。
 
 Dependencies:
 
-- `QDU-Robomaster/Referee`: provides the sentry decision data, `SendSentryPack()` and the `robot_game_ref` summary Topic.
+- `QDU-Robomaster/Referee@27referee` provides the sentry decision data, `SubmitSentryTargets()` and the `robot_game_ref` summary Topic.
 - LibXR.
 
 Hardware: the UART to the referee system, provided through `Referee`.
